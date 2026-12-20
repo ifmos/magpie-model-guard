@@ -1,6 +1,7 @@
 package check
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -142,6 +144,379 @@ func (c *codexAccountController) saveControls(st *codexAccountControls) error {
 	return nil
 }
 
+const codexProviderControlKey = "codex_provider_control"
+
+// codexProviderControl records that Guard switched Magpie's codex provider
+// off because every usable Codex login is isolated, together with the
+// provider's original off/offUntil JSON and whether Guard temporarily opened
+// the provider for a probe. It is saved before the file write so a crash
+// cannot lose the baseline.
+type codexProviderControl struct {
+	Off              bool            `json:"off,omitempty"`
+	Applied          bool            `json:"applied,omitempty"`
+	TemporaryOn      bool            `json:"temporary_on,omitempty"`
+	OriginalOff      json.RawMessage `json:"original_off,omitempty"`
+	OriginalOffUntil json.RawMessage `json:"original_off_until,omitempty"`
+}
+
+func (c *codexAccountController) loadProviderControl() (codexProviderControl, error) {
+	var pc codexProviderControl
+	ok, err := c.store.getKV(codexProviderControlKey, &pc)
+	if err != nil {
+		return pc, fmt.Errorf("无法读取 Codex 供应商停用状态：%w", err)
+	}
+	if !ok {
+		pc = codexProviderControl{}
+	}
+	return pc, nil
+}
+
+func (c *codexAccountController) saveProviderControl(pc codexProviderControl) error {
+	if err := c.store.setKV(codexProviderControlKey, pc); err != nil {
+		return fmt.Errorf("保存 Codex 供应商停用状态失败：%w", err)
+	}
+	return nil
+}
+
+func codexProvidersPath(configDir string) string {
+	return filepath.Join(configDir, "providers.json")
+}
+
+func cloneJSONRaw(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+	return append(json.RawMessage(nil), raw...)
+}
+
+// codexProviderDesiredOff reports whether Guard should switch Magpie's
+// codex provider off because every usable Codex login is an isolated target.
+// A non-isolated usable account keeps the provider available even while it
+// is switched off, so external edits keep their existing reconciliation and
+// fallback error path instead of leaving provider-off mode with a stale
+// fallback. An account the user enabled by hand also keeps the provider on
+// so the edit is reported instead of masked. Magpie still serves the
+// agent's signed-in (or first stand-in) Codex account when every saved row
+// says off, so the last account cannot be paused through logins.json alone.
+func codexProviderDesiredOff(accounts []CodexAccountInfo, targetsByID map[string]*CodexAccountTarget) bool {
+	isolatedAccount := false
+	for _, a := range accounts {
+		key := strings.ToLower(a.ID)
+		if t := targetsByID[key]; t != nil && t.Isolated {
+			if a.Lapsed == "" {
+				isolatedAccount = true
+			}
+			continue
+		}
+		if a.Lapsed != "" {
+			continue
+		}
+		return false
+	}
+	return isolatedAccount
+}
+
+func (c *codexAccountController) reconcileCodexProvider(ctx context.Context, desiredOff bool) error {
+	pc, err := c.loadProviderControl()
+	if err != nil {
+		return err
+	}
+	if !desiredOff && !pc.Off {
+		return nil
+	}
+	if strings.TrimSpace(c.configDir) == "" {
+		return errors.New("未配置 Magpie 配置目录")
+	}
+	lock, err := acquireSidecarLock(ctx, c.configDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	// Another instance sharing this config may have committed a new baseline
+	// before we took the lock; always reconcile from the locked read.
+	pc, err = c.loadProviderControl()
+	if err != nil {
+		return err
+	}
+	return c.reconcileCodexProviderLocked(ctx, pc, desiredOff)
+}
+
+func (c *codexAccountController) reconcileCodexProviderLocked(ctx context.Context, pc codexProviderControl, desiredOff bool) error {
+	path := codexProvidersPath(c.configDir)
+	origBytes, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if !pc.Off {
+			return errors.New("未找到 Magpie providers.json，无法停用 Codex 供应商")
+		}
+		if !desiredOff {
+			// The user deleted the file; stop owning it instead of recreating.
+			return c.saveProviderControl(codexProviderControl{})
+		}
+		return errors.New("Codex 供应商配置 providers.json 已被外部删除；已停止自动覆盖，请恢复文件或解除隔离")
+	} else if err != nil {
+		return fmt.Errorf("无法读取 Magpie 供应商配置：%w", err)
+	}
+	root, providers, err := supplierParseProviderBytes(bytes.TrimSpace(origBytes))
+	if err != nil {
+		return fmt.Errorf("providers.json 格式不正确：%w", err)
+	}
+	idx := supplierFindProvider(providers, "codex")
+	if !pc.Off {
+		if !desiredOff {
+			return nil
+		}
+		var origOff, origUntil json.RawMessage
+		if idx >= 0 {
+			origOff = cloneJSONRaw(providers[idx]["off"])
+			origUntil = cloneJSONRaw(providers[idx]["offUntil"])
+		}
+		pc = codexProviderControl{Off: true, OriginalOff: origOff, OriginalOffUntil: origUntil}
+		if err := c.saveProviderControl(pc); err != nil {
+			return err
+		}
+		if idx < 0 {
+			providers = append(providers, map[string]json.RawMessage{
+				"id":  json.RawMessage(`"codex"`),
+				"off": json.RawMessage(`true`),
+			})
+		} else {
+			providers[idx]["off"] = json.RawMessage(`true`)
+			delete(providers[idx], "offUntil")
+		}
+		if err := c.writeCodexProvidersLocked(path, origBytes, root, providers); err != nil {
+			// The file was not switched off by this attempt; release the
+			// ownership record so a retry snapshots the real baseline.
+			_ = c.saveProviderControl(codexProviderControl{})
+			return fmt.Errorf("停用 Codex 供应商失败：%w", err)
+		}
+		pc.Applied = true
+		if err := c.saveProviderControl(pc); err != nil {
+			// The file is off and the pending ledger still has the baseline;
+			// reconciliation finishes marking it applied on the next sync.
+			return err
+		}
+		return nil
+	}
+	if idx < 0 {
+		if !desiredOff {
+			return c.saveProviderControl(codexProviderControl{})
+		}
+		return errors.New("Codex 供应商条目已被外部删除；已停止自动覆盖，请恢复供应商或解除隔离")
+	}
+	curOff := rawJSONBool(providers[idx]["off"])
+	_, hasUntil := providers[idx]["offUntil"]
+	guardOff := curOff && !hasUntil
+	if !pc.Applied {
+		baselineSame := rawProviderFieldEqual(providers[idx], "off", pc.OriginalOff) &&
+			rawProviderFieldEqual(providers[idx], "offUntil", pc.OriginalOffUntil)
+		if !desiredOff {
+			if guardOff {
+				// The file write landed before the crash; restore below.
+			} else {
+				return c.saveProviderControl(codexProviderControl{})
+			}
+		} else if guardOff {
+			pc.Applied = true
+			if err := c.saveProviderControl(pc); err != nil {
+				return err
+			}
+		} else if baselineSame {
+			providers[idx]["off"] = json.RawMessage(`true`)
+			delete(providers[idx], "offUntil")
+			if err := c.writeCodexProvidersLocked(path, origBytes, root, providers); err != nil {
+				return fmt.Errorf("停用 Codex 供应商失败：%w", err)
+			}
+			pc.Applied = true
+			return c.saveProviderControl(pc)
+		} else {
+			return errors.New("Codex 供应商停用状态被外部修改；已停止自动覆盖，请恢复 off: true 或解除隔离")
+		}
+	}
+	valid := guardOff
+	if pc.TemporaryOn {
+		// A crash may happen before or after temporarily opening the provider.
+		valid = !hasUntil
+	}
+	if !valid {
+		if !desiredOff {
+			// An external edit won; leave its provider state and forget the baseline.
+			return c.saveProviderControl(codexProviderControl{})
+		}
+		return errors.New("Codex 供应商停用状态被外部修改；已停止自动覆盖，请恢复 off: true 或解除隔离")
+	}
+	if !desiredOff {
+		changed := setRawProviderField(providers[idx], "off", pc.OriginalOff)
+		if setRawProviderField(providers[idx], "offUntil", pc.OriginalOffUntil) {
+			changed = true
+		}
+		if changed {
+			if err := c.writeCodexProvidersLocked(path, origBytes, root, providers); err != nil {
+				return fmt.Errorf("恢复 Codex 供应商失败：%w", err)
+			}
+		}
+		return c.saveProviderControl(codexProviderControl{})
+	}
+	changed := false
+	if !curOff {
+		providers[idx]["off"] = json.RawMessage(`true`)
+		changed = true
+	}
+	if _, ok := providers[idx]["offUntil"]; ok {
+		delete(providers[idx], "offUntil")
+		changed = true
+	}
+	if changed {
+		if err := c.writeCodexProvidersLocked(path, origBytes, root, providers); err != nil {
+			return fmt.Errorf("确认 Codex 供应商停用状态失败：%w", err)
+		}
+	}
+	if pc.TemporaryOn {
+		pc.TemporaryOn = false
+		if err := c.saveProviderControl(pc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rawProviderFieldEqual(p map[string]json.RawMessage, key string, raw json.RawMessage) bool {
+	cur, ok := p[key]
+	if len(raw) == 0 {
+		return !ok
+	}
+	if !ok {
+		return false
+	}
+	return bytes.Equal(bytes.TrimSpace(cur), bytes.TrimSpace(raw))
+}
+
+func setRawProviderField(p map[string]json.RawMessage, key string, raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		if _, ok := p[key]; ok {
+			delete(p, key)
+			return true
+		}
+		return false
+	}
+	if old, ok := p[key]; ok && bytes.Equal(old, raw) {
+		return false
+	}
+	p[key] = cloneJSONRaw(raw)
+	return true
+}
+
+func (c *codexAccountController) writeCodexProvidersLocked(path string, origBytes []byte, root map[string]json.RawMessage, providers []map[string]json.RawMessage) error {
+	providersJSON, err := json.Marshal(providers)
+	if err != nil {
+		return fmt.Errorf("序列化 providers 失败：%w", err)
+	}
+	root["providers"] = json.RawMessage(providersJSON)
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化 providers.json 失败：%w", err)
+	}
+	out = append(out, '\n')
+	fresh, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("验证 providers.json 失败：%w", err)
+	}
+	if !bytes.Equal(fresh, origBytes) {
+		return errors.New("providers.json 在同步期间被外部修改，放弃写回以避免冲突")
+	}
+	if err := atomicWriteFile(path, out, 0o600); err != nil {
+		return fmt.Errorf("写入 providers.json 失败：%w", err)
+	}
+	return nil
+}
+
+// openCodexProviderForProbe briefly removes the guard-owned provider off
+// switch for a retest. The ledger records TemporaryOn before the file write
+// so a crash is closed again by reconciliation instead of becoming a manual
+// external edit.
+func (c *codexAccountController) openCodexProviderForProbe(ctx context.Context) error {
+	pc, err := c.loadProviderControl()
+	if err != nil {
+		return err
+	}
+	if !pc.Off || !pc.Applied {
+		return errors.New("Codex 供应商未处于已确认的保护性停用状态，无法安全复测")
+	}
+	if strings.TrimSpace(c.configDir) == "" {
+		return errors.New("未配置 Magpie 配置目录")
+	}
+	lock, err := acquireSidecarLock(ctx, c.configDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+	pc, err = c.loadProviderControl()
+	if err != nil {
+		return err
+	}
+	if !pc.Off || !pc.Applied {
+		return errors.New("Codex 供应商未处于已确认的保护性停用状态，无法安全复测")
+	}
+	path := codexProvidersPath(c.configDir)
+	origBytes, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return errors.New("Codex 供应商配置 providers.json 已被外部删除；已停止自动覆盖，请恢复文件或解除隔离")
+	} else if err != nil {
+		return fmt.Errorf("无法读取 Magpie 供应商配置：%w", err)
+	}
+	root, providers, err := supplierParseProviderBytes(bytes.TrimSpace(origBytes))
+	if err != nil {
+		return fmt.Errorf("providers.json 格式不正确：%w", err)
+	}
+	idx := supplierFindProvider(providers, "codex")
+	if idx < 0 {
+		return errors.New("Codex 供应商条目已被外部删除；已停止自动覆盖，请恢复供应商或解除隔离")
+	}
+	curOff := rawJSONBool(providers[idx]["off"])
+	_, hasUntil := providers[idx]["offUntil"]
+	if pc.TemporaryOn {
+		if !curOff && !hasUntil {
+			return nil
+		}
+		if hasUntil {
+			return errors.New("Codex 供应商停用状态被外部修改；已停止自动覆盖，请恢复 off: true 或解除隔离")
+		}
+	} else if !curOff || hasUntil {
+		return errors.New("Codex 供应商停用状态被外部修改；已停止自动覆盖，请恢复 off: true 或解除隔离")
+	}
+	if !pc.TemporaryOn {
+		pc.TemporaryOn = true
+		if err := c.saveProviderControl(pc); err != nil {
+			return err
+		}
+	}
+	delete(providers[idx], "off")
+	delete(providers[idx], "offUntil")
+	if err := c.writeCodexProvidersLocked(path, origBytes, root, providers); err != nil {
+		pc.TemporaryOn = false
+		_ = c.saveProviderControl(pc)
+		return err
+	}
+	return nil
+}
+
+func (c *codexAccountController) syncCodexProviderFromState(ctx context.Context) error {
+	accounts, err := c.accounts(true)
+	if err != nil {
+		return err
+	}
+	targets, err := c.store.CodexAccountTargets()
+	if err != nil {
+		return err
+	}
+	byID := make(map[string]*CodexAccountTarget, len(targets))
+	for _, t := range targets {
+		if t != nil {
+			byID[strings.ToLower(t.AccountID)] = t
+		}
+	}
+	return c.reconcileCodexProvider(ctx, codexProviderDesiredOff(accounts, byID))
+}
+
 func (c *codexAccountController) probing(accountID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -159,6 +534,17 @@ func (c *codexAccountController) setProbing(accountID string, on bool) {
 	} else {
 		delete(c.probingIDs, strings.ToLower(accountID))
 	}
+}
+
+func (c *codexAccountController) anyProbing() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, on := range c.probingIDs {
+		if on {
+			return true
+		}
+	}
+	return false
 }
 
 func readCodexLoginStates(configDir string) (map[string]codexLoginState, error) {
@@ -401,6 +787,10 @@ func (c *codexAccountController) syncAccountIsolation(ctx context.Context) error
 		return err
 	}
 	if len(controls.Accounts) == 0 && len(isolated) == 0 {
+		if err := c.reconcileCodexProvider(ctx, false); err != nil {
+			c.setError(err)
+			return err
+		}
 		return nil
 	}
 	live, err := readCodexLoginStates(c.configDir)
@@ -409,6 +799,7 @@ func (c *codexAccountController) syncAccountIsolation(ctx context.Context) error
 		return err
 	}
 	var firstErr error
+	externalAvailable := false
 	changed := false
 
 	// A recovered, deleted, or no-longer-isolated target gets its account and
@@ -486,27 +877,41 @@ func (c *codexAccountController) syncAccountIsolation(ctx context.Context) error
 				}
 				continue
 			}
+			// A fallback can be isolated, removed, or lapse after this
+			// control was applied, for example while another account is
+			// being isolated. Re-select one instead of reporting the stale
+			// fallback forever. A control with no fallback can pick one once
+			// a usable account returns. If the target was turned back on by
+			// hand, keep it applied so verifyAccountControl reports that
+			// edit instead of disabling it again.
+			needRebind := false
+			if ctl.Applied && ctl.FallbackID == "" {
+				needRebind = chooseCodexFallback(t, accounts, byID) != nil
+			} else if ctl.Applied && !fallbackUsable(ctl, accounts, byID) {
+				needRebind = true
+			}
+			if needRebind {
+				if st, ok := live[strings.ToLower(id)]; ok && !st.On {
+					ctl.Applied = false
+				}
+			}
 			if !ctl.Applied {
-				if !fallbackUsable(ctl, accounts, byID) {
-					fallback := chooseCodexFallback(t, accounts, byID)
-					if fallback == nil {
-						err := errors.New("没有其他可用 Codex 账号承接流量，无法停用该账号")
-						if firstErr == nil {
-							firstErr = err
-						}
-						continue
-					}
+				if ctl.FallbackID == "" || !fallbackUsable(ctl, accounts, byID) {
 					old := ctl
-					ctl = codexAccountControl{
-						User: t.User, FallbackID: fallback.ID, FallbackUser: fallback.User,
-						FallbackOn: fallback.On,
+					fallback := chooseCodexFallback(t, accounts, byID)
+					ctl = codexAccountControl{User: t.User}
+					newFallbackID := ""
+					if fallback != nil {
+						newFallbackID = fallback.ID
+						ctl.FallbackID, ctl.FallbackUser = fallback.ID, fallback.User
+						ctl.FallbackOn = fallback.On
+						if fs, ok := live[strings.ToLower(fallback.ID)]; ok {
+							ctl.FallbackOn, ctl.FallbackPaused = fs.On, fs.Paused
+						}
+						ctl.FallbackChanged = !ctl.FallbackOn || ctl.FallbackPaused
 					}
-					if fs, ok := live[strings.ToLower(fallback.ID)]; ok {
-						ctl.FallbackOn, ctl.FallbackPaused = fs.On, fs.Paused
-					}
-					ctl.FallbackChanged = !ctl.FallbackOn || ctl.FallbackPaused
 					oldFallbackNeeded := false
-					if old.FallbackChanged && old.FallbackID != "" && old.FallbackID != fallback.ID {
+					if old.FallbackChanged && old.FallbackID != "" && old.FallbackID != newFallbackID {
 						if depID := otherFallbackDependency(&controls, isolated, old.FallbackID, id); depID != "" {
 							dep := controls.Accounts[depID]
 							if !dep.FallbackChanged {
@@ -522,7 +927,7 @@ func (c *codexAccountController) syncAccountIsolation(ctx context.Context) error
 						c.setError(err)
 						return err
 					}
-					if !oldFallbackNeeded && old.FallbackChanged && old.FallbackID != "" && old.FallbackID != fallback.ID {
+					if !oldFallbackNeeded && old.FallbackChanged && old.FallbackID != "" && old.FallbackID != newFallbackID {
 						if _, ok := live[strings.ToLower(old.FallbackID)]; ok {
 							if ot := isolated[strings.ToLower(old.FallbackID)]; ot == nil || !ot.Isolated {
 								_ = c.updateLogins(ctx, []codexLoginChange{{
@@ -548,6 +953,9 @@ func (c *codexAccountController) syncAccountIsolation(ctx context.Context) error
 					return err
 				}
 				if err := verifyAccountControl(id, ctl, live, isolated); err != nil {
+					if st, ok := live[strings.ToLower(id)]; ok && st.On {
+						externalAvailable = true
+					}
 					ctl.Applied = true
 					controls.Accounts[id] = ctl
 					changed = true
@@ -562,6 +970,9 @@ func (c *codexAccountController) syncAccountIsolation(ctx context.Context) error
 				continue
 			}
 			if err := verifyAccountControl(id, ctl, live, isolated); err != nil {
+				if st, ok := live[strings.ToLower(id)]; ok && st.On {
+					externalAvailable = true
+				}
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -570,21 +981,15 @@ func (c *codexAccountController) syncAccountIsolation(ctx context.Context) error
 			continue
 		}
 		fallback := chooseCodexFallback(t, accounts, byID)
-		if fallback == nil {
-			err := errors.New("没有其他可用 Codex 账号承接流量，无法停用最后一个账号")
-			if firstErr == nil {
-				firstErr = err
+		ctl = codexAccountControl{User: t.User}
+		if fallback != nil {
+			ctl.FallbackID, ctl.FallbackUser = fallback.ID, fallback.User
+			ctl.FallbackOn = fallback.On
+			if fs, ok := live[strings.ToLower(fallback.ID)]; ok {
+				ctl.FallbackOn, ctl.FallbackPaused = fs.On, fs.Paused
 			}
-			continue
+			ctl.FallbackChanged = !ctl.FallbackOn || ctl.FallbackPaused
 		}
-		ctl = codexAccountControl{
-			User: t.User, FallbackID: fallback.ID, FallbackUser: fallback.User,
-			FallbackOn: fallback.On,
-		}
-		if fs, ok := live[strings.ToLower(fallback.ID)]; ok {
-			ctl.FallbackOn, ctl.FallbackPaused = fs.On, fs.Paused
-		}
-		ctl.FallbackChanged = !ctl.FallbackOn || ctl.FallbackPaused
 		// Journal the fallback's original values before changing either
 		// account. A crash can then retry the switch without losing them.
 		controls.Accounts[id] = ctl
@@ -607,6 +1012,9 @@ func (c *codexAccountController) syncAccountIsolation(ctx context.Context) error
 			return err
 		}
 		if err := verifyAccountControl(id, ctl, live, isolated); err != nil {
+			if st, ok := live[strings.ToLower(id)]; ok && st.On {
+				externalAvailable = true
+			}
 			ctl.Applied = true
 			controls.Accounts[id] = ctl
 			changed = true
@@ -623,6 +1031,12 @@ func (c *codexAccountController) syncAccountIsolation(ctx context.Context) error
 		if err := c.saveControls(&controls); err != nil {
 			c.setError(err)
 			return err
+		}
+	}
+	if !c.anyProbing() {
+		providerErr := c.reconcileCodexProvider(ctx, !externalAvailable && codexProviderDesiredOff(accounts, byID))
+		if providerErr != nil && firstErr == nil {
+			firstErr = providerErr
 		}
 	}
 	if firstErr != nil {
@@ -765,8 +1179,20 @@ func (c *codexAccountController) beginProbe(ctx context.Context, t *CodexAccount
 	if !ok || !ctl.Applied {
 		return false, errors.New("账号隔离尚未生效，无法安全复测")
 	}
-	if fb, ok := states[strings.ToLower(ctl.FallbackID)]; !ok || !fb.On || fb.Paused {
-		return false, fmt.Errorf("备用账号 %s 未启用，无法安全复测", ctl.FallbackUser)
+	providerOff := false
+	if ctl.FallbackID != "" {
+		if fb, ok := states[strings.ToLower(ctl.FallbackID)]; !ok || !fb.On || fb.Paused {
+			return false, fmt.Errorf("备用账号 %s 未启用，无法安全复测", ctl.FallbackUser)
+		}
+	} else {
+		pc, err := c.loadProviderControl()
+		if err != nil {
+			return false, err
+		}
+		if !pc.Off {
+			return false, errors.New("账号隔离没有可用备用账号，且 Codex 供应商未处于停用状态，无法安全复测")
+		}
+		providerOff = true
 	}
 	ctl.Probing = true
 	controls.Accounts[strings.ToLower(t.AccountID)] = ctl
@@ -781,6 +1207,22 @@ func (c *codexAccountController) beginProbe(ctx context.Context, t *CodexAccount
 		c.setProbing(t.AccountID, false)
 		return false, err
 	}
+	if providerOff {
+		// The account is enabled while the provider is still off, then the
+		// provider opens just for this probe.
+		if err := c.openCodexProviderForProbe(ctx); err != nil {
+			disableErr := c.setAccountForProbe(ctx, t, false)
+			ctl.Probing = false
+			ctl.Applied = disableErr == nil || errors.Is(disableErr, errCodexLoginChanged)
+			controls.Accounts[strings.ToLower(t.AccountID)] = ctl
+			_ = c.saveControls(&controls)
+			c.setProbing(t.AccountID, false)
+			if disableErr != nil {
+				return false, fmt.Errorf("开启 Codex 供应商供复测失败：%v；重新停用账号失败：%w", err, disableErr)
+			}
+			return false, fmt.Errorf("开启 Codex 供应商供复测失败：%w", err)
+		}
+	}
 	return true, nil
 }
 
@@ -791,7 +1233,16 @@ func (c *codexAccountController) beginProbe(ctx context.Context, t *CodexAccount
 func (c *codexAccountController) endProbe(ctx context.Context, t *CodexAccountTarget, enabled bool) error {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
-	defer c.setProbing(t.AccountID, false)
+	probeErr := c.endProbeLocked(ctx, t, enabled)
+	c.setProbing(t.AccountID, false)
+	// If the provider was opened for this probe and the account is still
+	// isolated, put it back off. A manual recovery that completed during
+	// the probe leaves the provider on instead.
+	providerErr := c.syncCodexProviderFromState(ctx)
+	return errors.Join(probeErr, providerErr)
+}
+
+func (c *codexAccountController) endProbeLocked(ctx context.Context, t *CodexAccountTarget, enabled bool) error {
 	controls, err := c.loadControls()
 	if err != nil {
 		return err

@@ -275,7 +275,10 @@ func TestCodexAccountEffortChangeDiscardsInflightVerdict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !states["aaaaaaaaaaaaaaaa"].On {
-		t.Fatalf("discarded retest changed the account switch: %+v", states)
+	if states["aaaaaaaaaaaaaaaa"].On || !states["aaaaaaaaaaaaaaaa"].Paused {
+		t.Fatalf("discarded retest left the isolated account available: %+v", states)
+	}
+	if !readCodexProviderOff(t, configDir) {
+		t.Fatal("discarded retest turned the disabled provider back on")
 	}
 }
